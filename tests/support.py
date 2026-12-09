@@ -60,8 +60,9 @@ def request(target, obj):
 
 
 class Service:
-    def __init__(self, path, gates=None, budget=None, expect=True):
+    def __init__(self, path, gates=None, budget=None, expect=True, cwd=None):
         self.path, self.gates = path, gates
+        self.cwd = cwd
         self.pid = None
         self.stdout = tempfile.TemporaryFile()
         self.stderr = tempfile.TemporaryFile()
@@ -83,9 +84,17 @@ class Service:
             self.broker, listener = socket.socketpair(type=socket.SOCK_DGRAM)
             cmd.extend(['--accept-fd', '100'])
             actions.append((os.POSIX_SPAWN_DUP2, listener.fileno(), 100))
+        # Python 3.11's os.posix_spawn has no cwd argument; spawn with the
+        # requested working directory by temporarily changing the supervisor
+        # cwd.  Every path passed to the child is absolute.
+        old_cwd = os.getcwd()
         try:
+            if cwd is not None:
+                os.chdir(cwd)
             self.pid = os.posix_spawn(PYTHON, cmd, env, file_actions=actions)
         finally:
+            if cwd is not None:
+                os.chdir(old_cwd)
             if listener is not None:
                 listener.close()
         self.result = None

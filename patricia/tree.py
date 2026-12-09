@@ -6,8 +6,9 @@ import re
 
 
 class Reject(Exception):
-    def __init__(self, code):
+    def __init__(self, code, detail=None):
         self.code = code
+        self.detail = detail
         super().__init__(code)
 
 

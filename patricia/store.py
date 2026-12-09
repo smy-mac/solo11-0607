@@ -17,6 +17,7 @@ import time
 import traceback
 import zlib
 
+from .quota import count_usage, over_limits, parse_quotas, quota_entries
 from .tree import Node, Reject, ancestors, edit, encode, payload, prefix, scan
 
 PAGE = 4096
@@ -102,23 +103,74 @@ class State:
     version: int
     root: tuple | None
     keys: int
+    quotas: tuple = ()
+
+
+def decode_quotas(raw):
+    if raw is None:
+        # Directories written by the pre-quota baseline carry no quota field.
+        return ()
+    if not isinstance(raw, list) or len(raw) > 16:
+        raise Damage('invalid quota configuration')
+    quotas = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, list) or len(item) != 2:
+            raise Damage('invalid quota entry')
+        bits, limit = item
+        if (type(bits) is not str or not re.fullmatch(r'[01]{0,128}', bits)
+                or type(limit) is not int or not 0 <= limit <= 32768):
+            raise Damage('invalid quota entry')
+        if bits in seen:
+            raise Damage('duplicate persisted quota prefix')
+        seen.add(bits)
+        quotas.append((bits, limit))
+    return tuple(sorted(quotas))
 
 
 def decode_state(obj):
-    if not isinstance(obj, dict) or set(obj) != {'seq', 'version', 'root', 'keys'}:
+    if not isinstance(obj, dict) or not {'seq', 'version', 'root', 'keys'} <= set(obj) \
+            or not set(obj) <= {'seq', 'version', 'root', 'keys', 'quotas'}:
         raise Damage('invalid root record')
     seq, version, keys, root = (obj[k] for k in ('seq', 'version', 'keys', 'root'))
     if (any(type(n) is not int for n in (seq, version, keys))
             or not 0 <= version <= seq < 2**63 or not 0 <= keys <= 32768):
         raise Damage('invalid version or cardinality')
+    quotas = decode_quotas(obj.get('quotas'))
     if seq == 0:
         if root is not None or keys:
             raise Damage('invalid initial root')
+    elif root is None:
+        # Quota-only replacements on a tree that is still empty keep the null root.
+        if keys != 0:
+            raise Damage('invalid root reference')
     elif (not isinstance(root, list) or len(root) != 2 or not isinstance(root[0], str)
           or not GEN.fullmatch(root[0]) or root[0] == '0'*32
           or type(root[1]) is not int or not 0 <= root[1] < DISK):
         raise Damage('invalid root reference')
-    return State(seq, version, tuple(root) if root else None, keys)
+    return State(seq, version, tuple(root) if root else None, keys, quotas)
+
+
+def valid_transition(parent, commit):
+    """Validate one WAL parent->commit step, including quota-only commits."""
+    if commit.seq != parent.seq + 1:
+        return False
+    if commit.version not in (parent.version, parent.version + 1):
+        return False
+    if commit.version == parent.version:
+        # Compaction republished the same logical state under a new physical root.
+        if commit.keys != parent.keys or commit.quotas != parent.quotas:
+            return False
+        if parent.root is None or commit.root is None:
+            return commit.root != parent.root
+        return commit.root[0] != parent.root[0]
+    # The logical version advanced by exactly one.
+    if commit.root == parent.root and commit.keys == parent.keys:
+        # Quota-only replacement leaves the tree untouched; the configuration
+        # may change, stay identical (re-replacement), or be cancelled to empty.
+        return True
+    # A data batch moves to a fresh root generation and carries quotas unchanged.
+    return commit.root != parent.root and commit.quotas == parent.quotas
 
 
 def write_all(fd, data):
@@ -345,10 +397,7 @@ class Store:
             if not isinstance(record, dict) or set(record) != {'parent', 'commit'}:
                 raise Damage('invalid WAL record')
             parent, commit = decode_state(record['parent']), decode_state(record['commit'])
-            if (commit.seq != parent.seq + 1 or commit.version not in (parent.version, parent.version + 1)
-                    or commit.version == parent.version and commit.keys != parent.keys
-                    or commit.root == parent.root or (commit.version == parent.version and parent.root
-                                                      and commit.root[0] == parent.root[0])):
+            if not valid_transition(parent, commit):
                 raise Damage('invalid WAL sequence')
             if pos == 0 and commit == state:
                 self.reachable(parent)
@@ -440,6 +489,58 @@ class Store:
             self.state = state
             self.collect()
 
+    def publish_config(self, parent, state):
+        """Durably replace the whole quota configuration (a root-only commit).
+
+        The tree root and key count are unchanged; the WAL/root frames carry
+        the new State including its quota tuple.
+        """
+        self.hook('quota_prepare')
+        record = frame(b'PTW1', canonical({'parent': asdict(parent), 'commit': asdict(state)}))
+        with open(self.path / 'wal', 'ab', buffering=0) as file:
+            write_all(file.fileno(), record)
+            os.fsync(file.fileno())
+        self.hook('quota_wal')
+        self.manifest(state)
+        self.hook('quota_rotation')
+        self.clear_wal()
+        with self.guard:
+            self.generations[state] = self.generations[parent]
+            self.state = state
+            self.collect()
+
+    def quota_set(self, req, check):
+        version = req.get('version')
+        if type(version) is not int or not 0 <= version < 2**63:
+            raise Reject('bad_batch', 'expected version must be a non-negative integer')
+        quotas = parse_quotas(req.get('quotas'))
+        self.lock_writer(check)
+        try:
+            check()
+            with self.guard:
+                parent = self.state
+                if parent.version != version:
+                    raise Reject('conflict')
+                if parent.seq == 2**63 - 1:
+                    raise Reject('capacity')
+            # Occupancy is measured against the committed snapshot named by the
+            # expected version; the writer lock makes this and the commit atomic
+            # with respect to batches and other quota replacements.
+            pages = Pages(self, check)
+            used = count_usage(parent.root, quotas, pages.node)
+            for index, (bits, limit) in enumerate(quotas):
+                if used[index] > limit:
+                    row = quota_entries(quotas, used)[index]
+                    raise Reject('quota_below_occupancy', {'range': row, 'ranges': [row]})
+            state = State(parent.seq + 1, parent.version + 1, parent.root, parent.keys, quotas)
+            self.publish_config(parent, state)
+            return {'version': state.version, 'quotas': quota_entries(quotas, used)}
+        except (OSError, Damage):
+            self.fail()
+            raise
+        finally:
+            self.writer.release()
+
     def lock_writer(self, check):
         while True:
             check()
@@ -478,6 +579,15 @@ class Store:
                 keys += (act == 'insert') - (act == 'delete')
                 if keys > 32768:
                     raise Reject('capacity')
+            # Quotas are adjudicated against the complete post-batch key set,
+            # so adding before deleting inside one batch is allowed.  The
+            # reject happens before any candidate is written: the whole batch,
+            # including out-of-range edits, is discarded.
+            if parent.quotas:
+                usage = count_usage(root, parent.quotas, pages.node)
+                over = over_limits(parent.quotas, usage)
+                if over:
+                    raise Reject('quota_exceeded', {'ranges': over})
             def size(ref):
                 if not isinstance(ref, Node):
                     return 0
@@ -494,7 +604,7 @@ class Store:
                 with self.guard:
                     self.discard(candidate)
                 raise
-            state = State(parent.seq + 1, parent.version + 1, ref, keys)
+            state = State(parent.seq + 1, parent.version + 1, ref, keys, parent.quotas)
             self.publish(parent, state, candidate, 'batch', inherited)
             return {'version': state.version}
         except (OSError, Damage):
@@ -536,7 +646,7 @@ class Store:
                 try:
                     check()
                     if self.state == parent:
-                        state = State(parent.seq + 1, parent.version, ref, parent.keys)
+                        state = State(parent.seq + 1, parent.version, ref, parent.keys, parent.quotas)
                         self.publish(parent, state, candidate, 'compact', set())
                         candidate = None
                         status = 'done'
@@ -605,8 +715,16 @@ class Store:
 
     def query(self, req, state, check):
         op = req['op']
-        key = prefix(req.get('prefix'))
         pages = Pages(self, check)
+        if op == 'quota_query':
+            # ``state`` is the pinned snapshot for this request (or the current
+            # state), so config and every occupancy row share one version.
+            used = count_usage(state.root, state.quotas, pages.node)
+            return {'version': state.version,
+                    'quotas': quota_entries(state.quotas, used),
+                    'access': {'nodes': pages.nodes, 'payloads': pages.values,
+                               'cache_misses': pages.misses}}
+        key = prefix(req.get('prefix'))
         if op == 'scan':
             limit, cursor = req.get('limit', 64), req.get('cursor')
             if type(limit) is not int or not 1 <= limit <= 64:
@@ -631,6 +749,8 @@ class Store:
         op = req['op']
         if op == 'batch':
             return self.batch(req, check)
+        if op == 'quota_set':
+            return self.quota_set(req, check)
         with self.guard:
             check()
             self.expire()

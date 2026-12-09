@@ -16,11 +16,14 @@ from .protocol import PipeListener, REQUEST, RESPONSE, receive, send
 from .store import Damage, Store
 from .tree import Reject
 
-READS = {'longest', 'chain', 'scan'}
+READS = {'longest', 'chain', 'scan', 'quota_query'}
 
 
-def error(code):
-    return {'ok': False, 'error': code}
+def error(code, detail=None):
+    reply = {'ok': False, 'error': code}
+    if detail is not None:
+        reply['detail'] = detail
+    return reply
 
 
 def test_hook():
@@ -148,7 +151,7 @@ class Server:
                     result = self.store.control(task.req, check, self.stop)
                 task.reply = {'ok': True, **result}
             except Reject as exc:
-                task.reply = error(exc.code)
+                task.reply = error(exc.code, exc.detail)
             except Exception:
                 self.failure()
             finally:
