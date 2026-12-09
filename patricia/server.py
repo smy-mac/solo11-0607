@@ -251,6 +251,8 @@ class Server:
                 thread.join()
             if self.store.job_thread is not None:
                 self.store.job_thread.join()
+            if self.store.audit_thread is not None:
+                self.store.audit_thread.join()
             os.close(self.store.fd)
         return 1 if self.store.broken else 0
 

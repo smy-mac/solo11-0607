@@ -180,6 +180,54 @@ class Pages:
         return {'prefix': encode(key), 'payload': base64.b64encode(self.value(ref)).decode()}
 
 
+class AuditPages:
+    """Read every page straight from disk; the shared cache can never validate storage."""
+    def __init__(self, store, check, visit, progress):
+        self.store, self.check, self.visit = store, check, visit
+        self.progress = progress
+        self.nodes = self.values = 0
+
+    def read_page(self, ref, tag):
+        self.check()
+        gen, offset = ref
+        if gen not in self.store.segments or not 0 <= offset < self.store.segments[gen]:
+            raise Damage('reference outside committed segment')
+        path = self.store.segment(gen)
+        with open(path, 'rb', buffering=0) as file:
+            file.seek(offset)
+            header = file.read(HEADER.size)
+            if len(header) != HEADER.size:
+                raise Damage('missing committed page')
+            magic, length, _ = HEADER.unpack(header)
+            if magic != tag or length > PAGE - HEADER.size:
+                raise Damage('invalid page header')
+            if offset + HEADER.size + length > self.store.segments[gen]:
+                raise Damage('page overruns committed segment')
+            # Checksum failures are Damage verdicts; raw OSError stays an
+            # inconclusive read so callers never mistake an I/O fault for corruption.
+            raw, _ = unpack(header + file.read(length), tag, PAGE)
+        self.visit((gen, offset))
+        return raw
+
+    def node(self, ref):
+        if ref is None:
+            return Node('')
+        self.nodes += 1
+        node = decode_node(self.read_page(ref, b'PTN1'))
+        with self.store.guard:
+            self.progress['nodes'] += 1
+        return node
+
+    def value(self, ref):
+        self.values += 1
+        raw = self.read_page(ref, b'PTV1')
+        if len(raw) > 512:
+            raise Damage('oversized stored payload')
+        with self.store.guard:
+            self.progress['payloads'] += 1
+        return raw
+
+
 class Candidate:
     def __init__(self, store, gen, allowance):
         self.store, self.gen, self.allowance = store, gen, allowance
@@ -237,6 +285,9 @@ class Store:
         self.secret = secrets.token_bytes(32)
         self.job = None
         self.job_thread = None
+        self.audit = None
+        self.audit_thread = None
+        self.quarantined = False
         self.broken = False
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -294,6 +345,42 @@ class Store:
         if count != state.keys:
             raise Damage('invalid key count')
         return gens
+
+    def audit_walk(self, state, pages):
+        """Validate every reachable node and payload of one committed state from disk."""
+        seen = set()
+        count = 0
+
+        def visit(ref, depth, bit=None):
+            nonlocal count
+            if ref in seen or len(seen) >= 65537:
+                raise Damage('invalid node ownership')
+            seen.add(ref)
+            node = pages.node(ref)
+            if bit is None and node.edge or bit is not None and not node.edge.startswith(bit):
+                raise Damage('invalid branch edge')
+            depth += len(node.edge)
+            if depth > 128 or bit is not None and node.value is None and (node.zero is None or node.one is None):
+                raise Damage('invalid compression or depth')
+            if node.value is not None:
+                pages.value(node.value)
+                count += 1
+            for child_bit, child in (('0', node.zero), ('1', node.one)):
+                if child is not None:
+                    if (not isinstance(child, tuple) or len(child) != 2 or not isinstance(child[0], str)
+                            or not GEN.fullmatch(child[0]) or child[0] == '0' * 32
+                            or type(child[1]) is not int):
+                        raise Damage('invalid child reference')
+                    visit(child, depth, child_bit)
+
+        if state.root:
+            if (not isinstance(state.root, tuple) or len(state.root) != 2
+                    or not GEN.fullmatch(state.root[0]) or state.root[0] == '0' * 32):
+                raise Damage('invalid root reference')
+            visit(state.root, 0)
+        if count != state.keys:
+            raise Damage('invalid key count')
+        return len(seen), count
 
     def read_bounded(self, name, limit):
         with open(self.path / name, 'rb') as file:
@@ -439,6 +526,8 @@ class Store:
             self.generations[state] = gens | {candidate.gen}
             self.state = state
             self.collect()
+        # The new root is durable and published to reads; only the reply remains.
+        self.hook(stage + '_published')
 
     def lock_writer(self, check):
         while True:
@@ -450,10 +539,102 @@ class Store:
     def compact_bound(keys):
         return (2 * keys + 1) * (HEADER.size + 1 + 16 + 3 * REF.size) + keys * (HEADER.size + 512)
 
+    def start_audit(self, stop):
+        with self.guard:
+            if self.audit_thread is not None and self.audit_thread.is_alive():
+                raise Reject('verify_busy')
+            target = self.state
+            self.pins[target] += 1
+            record = {'id': secrets.token_hex(12), 'status': 'running',
+                      'version': target.version, 'sequence': target.seq,
+                      'keys_total': target.keys, 'nodes_checked': 0, 'payloads_checked': 0,
+                      'pages_checked': 0, 'generations_checked': [], 'detail': None,
+                      'found_corrupt': False, 'incomplete': False}
+            self.audit = record
+            self.audit_thread = threading.Thread(
+                target=self.run_audit, args=(target, record, stop), daemon=True)
+            self.audit_thread.start()
+            return self.audit_snapshot()
+
+    def run_audit(self, target, record, stop):
+        def check():
+            if stop.is_set() or self.broken:
+                raise Reject('cancelled')
+
+        visited = set()
+        try:
+            self.hook('audit_start')
+            progress = {'nodes': 0, 'payloads': 0}
+
+            def visit(page_ref):
+                visited.add(page_ref)
+                with self.guard:
+                    record['pages_checked'] = len(visited)
+                    record['generations_checked'] = sorted({ref[0] for ref in visited})
+                    record['nodes_checked'] = progress['nodes']
+                    record['payloads_checked'] = progress['payloads']
+                # Pause after progress is observable so another connection can
+                # poll pages_checked while the audit is held inside this window.
+                self.hook('audit_page')
+
+            pages = AuditPages(self, check, visit, progress)
+            nodes, payloads = self.audit_walk(target, pages)
+            with self.guard:
+                record['status'] = 'passed'
+                record['nodes_checked'] = nodes
+                record['payloads_checked'] = payloads
+                record['pages_checked'] = len(visited)
+                record['generations_checked'] = sorted({ref[0] for ref in visited})
+            self.hook('audit_done')
+        except Reject:
+            with self.guard:
+                record['status'] = 'incomplete'
+                record['incomplete'] = True
+                record['detail'] = 'audit stopped before reaching a conclusion'
+        except Damage as exc:
+            with self.guard:
+                record['status'] = 'corrupt'
+                record['found_corrupt'] = True
+                record['detail'] = str(exc)
+                # Only damage to the state still current stops the healthy write path.
+                if self.state == target:
+                    self.quarantined = True
+        except OSError as exc:
+            with self.guard:
+                record['status'] = 'incomplete'
+                record['incomplete'] = True
+                record['detail'] = 'storage error without a damage verdict: ' + str(exc)
+        finally:
+            with self.guard:
+                self.unpin(target)
+
+    def audit_snapshot(self):
+        with self.guard:
+            if self.audit is None:
+                return {'active': False, 'status': 'idle', 'quarantined': self.quarantined,
+                        'current_version': self.state.version, 'current_sequence': self.state.seq,
+                        'current_checked': False}
+            record = dict(self.audit)
+            record['active'] = record['status'] == 'running'
+            record['quarantined'] = self.quarantined
+            record['current_version'] = self.state.version
+            record['current_sequence'] = self.state.seq
+            # Only a full verdict (pass or confirmed corruption) on exactly this
+            # logical version AND physical sequence counts as checked. An old
+            # physical state never covers a new one even at the same version.
+            record['current_checked'] = (
+                record['status'] in ('passed', 'corrupt')
+                and record['version'] == self.state.version
+                and record['sequence'] == self.state.seq)
+            return record
+
     def batch(self, req, check):
         ops, version = req.get('ops'), req.get('version')
         if type(version) is not int or not 0 <= version < 2**63 or not isinstance(ops, list) or not 1 <= len(ops) <= 32:
             raise Reject('bad_batch')
+        with self.guard:
+            if self.quarantined:
+                raise Reject('index_corrupt')
         operations = []
         for op in ops:
             if not isinstance(op, dict) or op.get('op') not in ('insert', 'replace', 'delete'):
@@ -505,6 +686,8 @@ class Store:
 
     def compact(self, deadline, stopped):
         with self.guard:
+            if self.quarantined:
+                raise Reject('index_corrupt')
             if self.job_thread is not None and self.job_thread.is_alive():
                 raise Reject('compaction_busy')
             self.job = {'id': secrets.token_hex(12), 'status': 'running'}
@@ -649,11 +832,16 @@ class Store:
                 return {}
             if op == 'compact':
                 return self.compact(time.monotonic() + 10, stop)
+            if op == 'verify':
+                return self.start_audit(stop)
+            if op == 'verify_status':
+                return self.audit_snapshot()
             if op == 'status':
                 logical, physical, reserved = self.usage()
                 return {'version': self.state.version, 'sequence': self.state.seq, 'keys': self.state.keys,
                         'root_generation': self.state.root[0] if self.state.root else None,
                         'segments': dict(self.segments), 'logical_bytes': logical, 'physical_bytes': physical,
                         'reserved_bytes': reserved, 'budget_bytes': self.budget, 'views': len(self.views),
-                        'pinned_reads_and_jobs': sum(self.pins.values()), 'compaction': self.job}
+                        'pinned_reads_and_jobs': sum(self.pins.values()), 'compaction': self.job,
+                        'quarantined': self.quarantined, 'verify': self.audit_snapshot()}
             raise Reject('bad_op')

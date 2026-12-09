@@ -128,6 +128,10 @@ class Service:
 
     def close(self, sig=signal.SIGTERM, seconds=13):
         if not self.poll() and sig is not None:
+            # Never let a parked test gate turn a graceful shutdown into a watchdog kill.
+            if self.gates is not None and self.gates.exists():
+                for marker in self.gates.glob('*.release'):
+                    marker.touch()
             os.kill(self.pid, sig)
         try:
             return wait_for(self.poll, seconds)
@@ -167,6 +171,24 @@ class Service:
             assert job['id'] == token
             return job if job['status'] != 'running' else None
         return wait_for(done, 12)
+
+    def start_verify(self):
+        reply = self.good('verify')
+        assert reply['status'] == 'running', reply
+        return reply
+
+    def await_verify(self):
+        def settled():
+            report = self.good('verify_status')
+            assert report['active'] is not None
+            return report if not report['active'] else None
+        return wait_for(settled, 15)
+
+    def wait_verify_progress(self):
+        def touched():
+            report = self.good('verify_status')
+            return report if report['active'] and report['pages_checked'] else None
+        return wait_for(touched, 10)
 
 
 def key(bits):
