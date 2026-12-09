@@ -48,6 +48,8 @@ class Node:
     value: object = None
     zero: object = None
     one: object = None
+    # Non-negative signed-64 tick at which this rule expires; None means permanent.
+    expires: object = None
 
     def child(self, bit):
         return self.zero if bit == '0' else self.one
@@ -63,29 +65,33 @@ def common(a, b):
     return min(len(a), len(b))
 
 
-def edit(ref, key, action, value, read, root=False):
+def edit(ref, key, action, value, read, expires=None, root=False):
     if ref is None:
         if action != 'insert':
             raise Reject('missing_key')
-        return Node(key, value)
+        return Node(key, value, expires=expires)
     node = read(ref)
     shared = common(key, node.edge)
     if shared < len(node.edge):
         if action != 'insert':
             raise Reject('missing_key')
         old = replace(node, edge=node.edge[shared:])
-        parent = Node(key[:shared], value if shared == len(key) else None)
+        parent = Node(key[:shared], value if shared == len(key) else None,
+                      expires=expires if shared == len(key) else None)
         parent = parent.attach(old.edge[0], old)
         if shared < len(key):
-            parent = parent.attach(key[shared], Node(key[shared:], value))
+            parent = parent.attach(key[shared], Node(key[shared:], value, expires=expires))
         return parent
     rest = key[shared:]
     if rest:
-        node = node.attach(rest[0], edit(node.child(rest[0]), rest, action, value, read))
+        node = node.attach(rest[0], edit(node.child(rest[0]), rest, action, value, read,
+                                         expires=expires))
     else:
         if (node.value is not None) == (action == 'insert'):
             raise Reject('exists' if action == 'insert' else 'missing_key')
-        node = replace(node, value=value)
+        # A replacement installs the new rule's own expiry (None => permanent);
+        # an expired key re-inserted this way never inherits the old expiry.
+        node = replace(node, value=value, expires=expires)
     if not root and node.value is None:
         children = [c for c in (node.zero, node.one) if c is not None]
         if not children:
@@ -94,6 +100,24 @@ def edit(ref, key, action, value, read, root=False):
             child = read(children[0])
             return replace(child, edge=node.edge + child.edge)
     return node
+
+
+def expiring_keys(root, tick, read):
+    """Yield (key, expiry) for rules whose expiry point is at or below tick.
+
+    Traversal is bit-lexicographic with a node emitted before its descendants,
+    matching scan ordering. Expiry metadata lives on the valued node of a key.
+    """
+    def visit(ref, parent):
+        node = read(ref)
+        key = parent + node.edge
+        if node.value is not None and node.expires is not None and node.expires <= tick:
+            yield key, node.expires
+        for bit in ('0', '1'):
+            child = node.child(bit)
+            if child is not None:
+                yield from visit(child, key)
+    return visit(root, '')
 
 
 def ancestors(root, query, read, item, longest=False):

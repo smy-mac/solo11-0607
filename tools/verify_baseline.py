@@ -23,6 +23,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / 'tests')]
 
 import patricia
 from support import PYTHON, Service, answer, key, operation, request, transport
+import window_scenario as window_spec
 
 # Loaded in the supervisor, then in each fresh Python interpreter via sitecustomize.
 OFFLINE = '''import socket
@@ -260,10 +261,10 @@ def main():
             manifest = workload()
             report['workload']['input_sha256'] = hashlib.sha256(serialized(manifest)).hexdigest()
             test_cmd = [PYTHON, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-v']
-            test = subprocess.run(test_cmd, cwd=ROOT, capture_output=True, text=True, timeout=120)
+            test = subprocess.run(test_cmd, cwd=ROOT, capture_output=True, text=True, timeout=300)
             report['tests'] = {'command': test_cmd, 'exit': test.returncode,
                                'stdout': test.stdout, 'stderr': test.stderr}
-            report['checks'].append({'name': 'normal requests, capacity and corruption protection, concurrent snapshots and compaction, SIGKILL recovery and shutdown',
+            report['checks'].append({'name': 'normal requests, capacity and corruption protection, concurrent snapshots and compaction, SIGKILL recovery and shutdown, tick expiry and window advance',
                                      'passed': test.returncode == 0})
             assert test.returncode == 0, 'system tests failed'
             try:
@@ -280,9 +281,41 @@ def main():
                 {'name': 'throughput', 'unit': 'ops/s', 'value': statistics.mean(row['throughput_ops_per_second'] for row in measured)},
                 {'name': 'peak_rss', 'unit': 'KiB', 'value': max(row['service']['peak_rss_kib'] for row in measured)}]
             assert all(m['value'] > 0 for m in report['measurements'])
+            # The tick-window acceptance entry: fixed 2048-key switch, 1 warmup +
+            # 3 measured rounds under the 3,400,000 byte budget, space caps,
+            # cursor/snapshot semantics, compaction reclamation and SIGKILL branches.
+            window_report_dir = path / 'window-report'
+            window_cmd = [PYTHON, '-B', str(ROOT / 'tools' / 'verify_window.py'),
+                          '--report-dir', str(window_report_dir)]
+            window = subprocess.run(window_cmd, cwd=ROOT, capture_output=True, text=True, timeout=900)
+            report['window_verify'] = {'command': window_cmd, 'exit': window.returncode,
+                                       'stdout_tail': window.stdout[-4000:],
+                                       'stderr_tail': window.stderr[-4000:]}
+            window_path = window_report_dir / 'window.json'
+            if window_path.exists():
+                window_report = json.loads(window_path.read_text())
+                report['window'] = {
+                    'exit_status': window_report.get('exit_status'),
+                    'measurements': window_report.get('measurements'),
+                    'rounds': [{k: row.get(k) for k in ('round', 'warmup', 'window_peak_logical_bytes',
+                                                        'checkpoint_logical_bytes', 'window_seconds',
+                                                        'cli_wire_requests', 'max_cli_latency_seconds',
+                                                        'service_peak_rss_kib', 'service_exit', 'checks_passed')}
+                               for row in window_report.get('rounds', [])],
+                    'recovery_passed': window_report.get('recovery', {}).get('passed'),
+                    'old_format_passed': window_report.get('old_format', {}).get('passed'),
+                    'checks': window_report.get('checks', []),
+                    'failure': window_report.get('failure')}
+            assert window.returncode == 0 and window_path.exists(), (
+                'window verification failed', window.stderr[-4000:], window.stdout[-4000:])
+            assert report['window']['measurements']['window_peak_logical_bytes_max'] <= window_spec.BUDGET_BYTES
+            assert report['window']['measurements']['checkpoint_logical_bytes_max'] <= window_spec.CHECKPOINT_LOGICAL_LIMIT
+            report['checks'].append({'name': 'fixed tick-window switch with budget and SIGKILL recovery '
+                                            '(tools/verify_window.py)', 'passed': True})
         except Exception:
             failure = traceback.format_exc()
             report['failure'] = failure
+            report['checks'].append({'name': 'baseline or window phase', 'passed': False})
         report['exit_status'] = int(failure is not None)
         report['report_sha256'] = hashlib.sha256(serialized(report)).hexdigest()
         line = serialized(report).decode()
